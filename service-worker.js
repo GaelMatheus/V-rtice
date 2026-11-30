@@ -1,4 +1,4 @@
-const CACHE="vertice-fuvest-supabase-v20";
+const CACHE="vertice-fuvest-supabase-v21";
 const FILES=["./","./index.html","./styles.css","./script.js","./data.js","./manifest.webmanifest","./assets/vertice-mark.svg","./assets/subjects/portugues.svg","./assets/subjects/matematica.svg","./assets/subjects/fisica.svg","./assets/subjects/quimica.svg","./assets/subjects/biologia.svg","./assets/subjects/geografia.svg","./assets/subjects/historia.svg","./assets/subjects/ingles.svg","./assets/subjects/filosofia.svg","./assets/subjects/sociologia.svg","./assets/subjects/arte.svg","./assets/subjects/educacao-fisica.svg"];
 self.addEventListener("install",event=>event.waitUntil(caches.open(CACHE).then(cache=>cache.addAll(FILES)).then(()=>self.skipWaiting())));
 self.addEventListener("activate",event=>event.waitUntil(caches.keys().then(keys=>Promise.all(keys.filter(key=>key!==CACHE).map(key=>caches.delete(key)))).then(()=>self.clients.claim())));

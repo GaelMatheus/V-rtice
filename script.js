@@ -11,6 +11,18 @@ const page = $("#pageContent"), modal = $("#modalBackdrop"), modalContent = $("#
 /* ---------- armazenamento local + sincronização segura por conta ---------- */
 const STORE_PREFIX = "vertice08:";
 const META_PREFIX = STORE_PREFIX + "__meta:";
+const SESSION_TOKEN_KEY = "sb-mcyqimtjutqkeoevejdl-auth-token";
+function wipeAllLocalProgress() {
+  try {
+    for (let i = localStorage.length - 1; i >= 0; i--) {
+      const key = localStorage.key(i);
+      if (key && key.startsWith(STORE_PREFIX)) localStorage.removeItem(key);
+    }
+  } catch (e) {}
+}
+// Sem conta logada não existe progresso salvo: descarta qualquer resto local (inclui versões antigas).
+try { if (!localStorage.getItem(SESSION_TOKEN_KEY)) wipeAllLocalProgress(); } catch (e) {}
+const guestMem = {}; // visitante: progresso só em memória, some ao recarregar/sair
 let user = null;
 let authUserRaw = null;
 let cloudSyncReady = false;
@@ -56,16 +68,13 @@ function writeLocalSnapshot(values) {
 }
 function accountCacheKey(id) { return "offline:" + id; }
 // O perfil visitante tem um snapshot próprio, separado de qualquer conta autenticada.
-function saveGuestOfflineCache() {
-  if (cloudHydrationBusy || metaRead("owner", null)) return;
-  metaWrite("offline:guest", { values: readLocalSnapshot(), revisions: metaRead("revisions", {}) });
-}
-function loadGuestOfflineCache() { return metaRead("offline:guest", null); }
+function saveGuestOfflineCache() { /* visitante não salva nada localmente */ }
+function loadGuestOfflineCache() { return null; }
 function switchToGuestContext() {
-  const guest = loadGuestOfflineCache();
-  writeLocalSnapshot(guest?.values || {});
-  metaWrite("revisions", guest?.revisions || {});
-  metaWrite("owner", null);
+  // Saiu da conta: apaga TUDO que era local (progresso, caches offline, revisões) e começa um jogo novo.
+  clearTimeout(cloudSyncTimer);
+  Object.keys(guestMem).forEach(k => delete guestMem[k]);
+  wipeAllLocalProgress();
   cloudSyncReady = false; cloudSyncUserId = null; authUserRaw = null; user = null;
   hydrateAppStateFromStore();
   paintProfile(); paintCloud(); render();
@@ -101,7 +110,7 @@ function markLocalChange(key) {
 function scheduleCloudSave() {
   if (!user?.id || !cloudSyncReady || cloudSyncUserId !== user.id || !navigator.onLine) return;
   clearTimeout(cloudSyncTimer);
-  cloudSyncTimer = setTimeout(() => saveCloudProgress(), 1200);
+  cloudSyncTimer = setTimeout(() => saveCloudProgress(), 500);
 }
 function normalizeCloudData(data) {
   if (!data || typeof data !== "object" || Array.isArray(data)) return { values: {}, revisions: {} };
@@ -186,8 +195,14 @@ async function saveCloudProgress() {
   } finally { cloudSyncBusy = false; }
 }
 const store = {
-  get(k, d) { try { const v = localStorage.getItem(STORE_PREFIX + k); return v == null ? d : JSON.parse(v); } catch (e) { return d; } },
+  get(k, d) {
+    if (!metaRead("owner", null)) {
+      return Object.prototype.hasOwnProperty.call(guestMem, k) ? JSON.parse(JSON.stringify(guestMem[k])) : d;
+    }
+    try { const v = localStorage.getItem(STORE_PREFIX + k); return v == null ? d : JSON.parse(v); } catch (e) { return d; }
+  },
   set(k, v) {
+    if (!metaRead("owner", null)) { guestMem[k] = JSON.parse(JSON.stringify(v)); return; }
     try { localStorage.setItem(STORE_PREFIX + k, JSON.stringify(v)); } catch (e) {}
     markLocalChange(k);
   }
@@ -581,8 +596,7 @@ async function applyAuthenticatedUser(authUser, session) {
   authApplyPromise = (async () => {
     authUserRaw = authUser;
     const previousOwner = metaRead("owner", null);
-    const guestSnapshot = previousOwner ? null : (loadGuestOfflineCache() || { values: readLocalSnapshot(), revisions: metaRead("revisions", {}) });
-    if (!previousOwner && guestSnapshot && !loadGuestOfflineCache()) metaWrite("offline:guest", guestSnapshot);
+    const guestSnapshot = null; // o jogo de visitante não é carregado para dentro de nenhuma conta
     if (previousOwner && previousOwner !== authUser.id) saveAccountOfflineCache(previousOwner);
 
     // Carrega primeiro o cache desta conta; nunca reutiliza o snapshot de outra conta.
@@ -665,18 +679,15 @@ async function applyAuthenticatedUser(authUser, session) {
 }
 async function initializeAuth() {
   if (!supabaseClient) { console.error("Supabase SDK indisponível."); return; }
-  if (!metaRead("owner", null) && !loadGuestOfflineCache()) saveGuestOfflineCache();
   const { data: { session } } = await supabaseClient.auth.getSession();
   if (session?.user) await applyAuthenticatedUser(session.user, session);
+  else if (metaRead("owner", null) && navigator.onLine) { switchToGuestContext(); }
   supabaseClient.auth.onAuthStateChange((event, session) => {
     if (session?.user) setTimeout(() => applyAuthenticatedUser(session.user, session).catch(console.error), 0);
     else if (event === "SIGNED_OUT") {
       clearTimeout(cloudSyncTimer);
-      const oldId = cloudSyncUserId || metaRead("owner", null);
-      if (oldId) saveAccountOfflineCache(oldId);
       if (realtimeChannel) { supabaseClient.removeChannel(realtimeChannel); realtimeChannel = null; }
-      // O snapshot da conta fica preservado; a interface volta ao perfil visitante.
-      saveGuestOfflineCache();
+      // Saiu da conta: nada fica neste aparelho; volta a um jogo novo de visitante.
       switchToGuestContext();
     }
   });
@@ -693,7 +704,7 @@ async function initializeAuth() {
   });
   window.setInterval(() => {
     if (document.visibilityState === "visible" && user?.id && navigator.onLine && cloudSyncReady) saveCloudProgress();
-  }, 12000);
+  }, 8000);
   window.addEventListener("pagehide", () => { saveAccountOfflineCache(user?.id); saveCloudProgress(); saveGuestOfflineCache(); });
 }
 async function resetPassword() {
