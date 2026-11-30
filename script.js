@@ -19,6 +19,7 @@ let cloudSyncTimer = null;
 let cloudSyncBusy = false;
 let cloudSyncAgain = false;
 let cloudHydrationBusy = false;
+let realtimeChannel = null;
 let authApplyPromise = null;
 let authApplyPromiseUserId = null;
 const SUPABASE_URL = "https://mcyqimtjutqkeoevejdl.supabase.co";
@@ -54,6 +55,21 @@ function writeLocalSnapshot(values) {
   } finally { cloudHydrationBusy = false; }
 }
 function accountCacheKey(id) { return "offline:" + id; }
+// O perfil visitante tem um snapshot próprio, separado de qualquer conta autenticada.
+function saveGuestOfflineCache() {
+  if (cloudHydrationBusy || metaRead("owner", null)) return;
+  metaWrite("offline:guest", { values: readLocalSnapshot(), revisions: metaRead("revisions", {}) });
+}
+function loadGuestOfflineCache() { return metaRead("offline:guest", null); }
+function switchToGuestContext() {
+  const guest = loadGuestOfflineCache();
+  writeLocalSnapshot(guest?.values || {});
+  metaWrite("revisions", guest?.revisions || {});
+  metaWrite("owner", null);
+  cloudSyncReady = false; cloudSyncUserId = null; authUserRaw = null; user = null;
+  hydrateAppStateFromStore();
+  paintProfile(); paintCloud(); render();
+}
 function saveAccountOfflineCache(id) {
   if (!id || cloudHydrationBusy) return;
   metaWrite(accountCacheKey(id), { values: readLocalSnapshot(), revisions: metaRead("revisions", {}) });
@@ -74,11 +90,12 @@ function nextRevision() {
 function markLocalChange(key) {
   if (cloudHydrationBusy) return;
   const ownerId = metaRead("owner", null);
-  if (!ownerId) return;
+  if (!ownerId) { saveGuestOfflineCache(); return; }
   const revisions = metaRead("revisions", {});
   revisions[key] = nextRevision();
   metaWrite("revisions", revisions);
   saveAccountOfflineCache(ownerId);
+  metaWrite("pendingSync:" + ownerId, true);
   if (user?.id === ownerId) scheduleCloudSave();
 }
 function scheduleCloudSave() {
@@ -162,6 +179,7 @@ async function saveCloudProgress() {
       // Mantém o cache offline alinhado com a versão mesclada mais recente.
       advanceRevisionFloor(merged.revisions);
       saveAccountOfflineCache(ownerId);
+      metaWrite("pendingSync:" + ownerId, false);
     } while (cloudSyncAgain);
   } catch (error) {
     console.warn("Falha ao sincronizar. O progresso continua salvo neste dispositivo e será reenviado quando a conexão voltar.", error);
@@ -562,60 +580,78 @@ async function applyAuthenticatedUser(authUser, session) {
   authApplyPromiseUserId = authUser.id;
   authApplyPromise = (async () => {
     authUserRaw = authUser;
-    let profile = null;
-    const { data: profileData, error: profileError } = await supabaseClient.from("profiles").select("id,name,email,career_id,career_name").eq("id", authUser.id).maybeSingle();
-    if (profileError) console.warn("Não foi possível carregar o perfil:", profileError);
-    profile = profileData;
-    user = { id: authUser.id, name: profile?.name || authUser.user_metadata?.name || authUser.email?.split("@")[0] || "Estudante", email: authUser.email || "" };
+    const previousOwner = metaRead("owner", null);
+    const guestSnapshot = previousOwner ? null : (loadGuestOfflineCache() || { values: readLocalSnapshot(), revisions: metaRead("revisions", {}) });
+    if (!previousOwner && guestSnapshot && !loadGuestOfflineCache()) metaWrite("offline:guest", guestSnapshot);
+    if (previousOwner && previousOwner !== authUser.id) saveAccountOfflineCache(previousOwner);
 
-    // Isola os dados de cada conta neste aparelho. O primeiro login reivindica
-    // o progresso antigo sem proprietário; contas seguintes recebem seu próprio cache.
-    let localOwner = metaRead("owner", null);
-    if (localOwner && localOwner !== authUser.id) {
-      saveAccountOfflineCache(localOwner);
-      const accountCache = loadAccountOfflineCache(authUser.id);
+    // Carrega primeiro o cache desta conta; nunca reutiliza o snapshot de outra conta.
+    const accountCache = loadAccountOfflineCache(authUser.id);
+    if (previousOwner !== authUser.id) {
       writeLocalSnapshot(accountCache?.values || {});
       metaWrite("revisions", accountCache?.revisions || {});
-      localOwner = authUser.id;
-    }
-    const localValuesBeforeCloud = readLocalSnapshot();
-    const localRevisionsBeforeCloud = metaRead("revisions", {});
-    if (!localOwner) {
-      Object.keys(localValuesBeforeCloud).forEach(key => {
-        if (!localRevisionsBeforeCloud[key]) localRevisionsBeforeCloud[key] = nextRevision();
-      });
-      metaWrite("revisions", localRevisionsBeforeCloud);
     }
     metaWrite("owner", authUser.id);
+    user = { id: authUser.id, name: authUser.user_metadata?.name || authUser.email?.split("@")[0] || "Estudante", email: authUser.email || "" };
 
-    const { data: cloudRow, error: cloudError } = await supabaseClient.from("user_data").select("data").eq("user_id", authUser.id).maybeSingle();
-    if (cloudError) {
-      console.warn("A nuvem está indisponível; o Vértice continuará funcionando localmente.", cloudError);
+    const { data: profileData, error: profileError } = await supabaseClient.from("profiles").select("id,name,email,career_id,career_name").eq("id", authUser.id).maybeSingle();
+    if (profileError) console.warn("Não foi possível carregar o perfil:", profileError);
+    if (profileData?.name) user.name = profileData.name;
+
+    if (!navigator.onLine) {
       cloudSyncReady = false; cloudSyncUserId = authUser.id;
       saveAccountOfflineCache(authUser.id);
     } else {
-      const cloud = normalizeCloudData(cloudRow?.data);
-      const merged = mergeProgress(readLocalSnapshot(), metaRead("revisions", {}), cloud.values, cloud.revisions);
-      writeLocalSnapshot(merged.values);
-      metaWrite("revisions", merged.revisions);
-      advanceRevisionFloor(merged.revisions);
-      cloudSyncUserId = authUser.id;
-      cloudSyncReady = true;
-      saveAccountOfflineCache(authUser.id);
-      const payload = { schema: 2, values: merged.values, revisions: merged.revisions };
-      const current = { schema: 2, values: cloud.values, revisions: cloud.revisions };
-      if (stableStringify(payload) !== stableStringify(current)) {
-        const { error: uploadError } = await supabaseClient.from("user_data").upsert({
-          user_id: authUser.id, data: payload, updated_at: new Date().toISOString()
-        }, { onConflict: "user_id" });
-        if (uploadError) console.warn("A cópia local será sincronizada quando possível:", uploadError);
+      const { data: cloudRow, error: cloudError } = await supabaseClient.from("user_data").select("data").eq("user_id", authUser.id).maybeSingle();
+      if (cloudError) {
+        console.warn("A nuvem está indisponível; o progresso ficará salvo localmente até a conexão voltar.", cloudError);
+        cloudSyncReady = false; cloudSyncUserId = authUser.id;
+        saveAccountOfflineCache(authUser.id);
+      } else {
+        const cloud = normalizeCloudData(cloudRow?.data);
+        const cloudHasProgress = Object.keys(cloud.values).length > 0;
+        const migrated = metaRead("guestMigrated:" + authUser.id, false);
+        let localValues = readLocalSnapshot(), localRevisions = metaRead("revisions", {});
+
+        // Migração automática só para conta sem progresso remoto/cache, uma única vez.
+        if (!cloudHasProgress && !accountCache && !migrated && !metaRead("guestClaimedBy", null) && guestSnapshot) {
+          localValues = guestSnapshot.values || {};
+          localRevisions = guestSnapshot.revisions || {};
+          metaWrite("guestMigrated:" + authUser.id, true);
+          metaWrite("guestClaimedBy", authUser.id);
+        }
+        const merged = mergeProgress(localValues, localRevisions, cloud.values, cloud.revisions);
+        writeLocalSnapshot(merged.values);
+        metaWrite("revisions", merged.revisions);
+        advanceRevisionFloor(merged.revisions);
+        cloudSyncUserId = authUser.id;
+        cloudSyncReady = true;
+        saveAccountOfflineCache(authUser.id);
+
+        const payload = { schema: 2, values: merged.values, revisions: merged.revisions };
+        const current = { schema: 2, values: cloud.values, revisions: cloud.revisions };
+        if (stableStringify(payload) !== stableStringify(current)) {
+          const { error: uploadError } = await supabaseClient.from("user_data").upsert({
+            user_id: authUser.id, data: payload, updated_at: new Date().toISOString()
+          }, { onConflict: "user_id" });
+          if (uploadError) {
+            console.warn("A cópia local será sincronizada quando possível:", uploadError);
+            metaWrite("pendingSync:" + authUser.id, true);
+          } else metaWrite("pendingSync:" + authUser.id, false);
+        }
+
+        // Realtime apenas avisa que houve mudança; a sincronização relê a linha canônica.
+        if (realtimeChannel) { await supabaseClient.removeChannel(realtimeChannel); realtimeChannel = null; }
+        realtimeChannel = supabaseClient.channel("user-data-" + authUser.id)
+          .on("postgres_changes", { event: "*", schema: "public", table: "user_data", filter: "user_id=eq." + authUser.id }, payload => {
+            if (payload.new?.user_id === user?.id && cloudSyncReady && navigator.onLine) saveCloudProgress();
+          }).subscribe();
       }
     }
 
-    // Atualiza as variáveis que já estavam em memória, sem location.reload().
     hydrateAppStateFromStore();
-    if (profile?.career_id) {
-      const career = D.careers.find(c => c.id === profile.career_id);
+    if (profileData?.career_id) {
+      const career = D.careers.find(c => c.id === profileData.career_id);
       if (career) { activeCareer = career; store.set("careerId", career.id); applyTheme(career); }
     } else if (activeCareer?.id && navigator.onLine) {
       const { error } = await supabaseClient.from("profiles").update({ career_id: activeCareer.id, career_name: activeCareer.name }).eq("id", authUser.id);
@@ -629,33 +665,36 @@ async function applyAuthenticatedUser(authUser, session) {
 }
 async function initializeAuth() {
   if (!supabaseClient) { console.error("Supabase SDK indisponível."); return; }
+  if (!metaRead("owner", null) && !loadGuestOfflineCache()) saveGuestOfflineCache();
   const { data: { session } } = await supabaseClient.auth.getSession();
   if (session?.user) await applyAuthenticatedUser(session.user, session);
   supabaseClient.auth.onAuthStateChange((event, session) => {
     if (session?.user) setTimeout(() => applyAuthenticatedUser(session.user, session).catch(console.error), 0);
     else if (event === "SIGNED_OUT") {
       clearTimeout(cloudSyncTimer);
-      saveAccountOfflineCache(cloudSyncUserId);
-      cloudSyncReady = false; cloudSyncUserId = null; user = null; authUserRaw = null;
-      paintProfile(); render();
+      const oldId = cloudSyncUserId || metaRead("owner", null);
+      if (oldId) saveAccountOfflineCache(oldId);
+      if (realtimeChannel) { supabaseClient.removeChannel(realtimeChannel); realtimeChannel = null; }
+      // O snapshot da conta fica preservado; a interface volta ao perfil visitante.
+      saveGuestOfflineCache();
+      switchToGuestContext();
     }
   });
   window.addEventListener("online", () => {
-    if (!user?.id) return;
-    if (cloudSyncReady && cloudSyncUserId === user.id) saveCloudProgress();
-    else if (authUserRaw) applyAuthenticatedUser(authUserRaw).catch(console.error);
+    if (user?.id) {
+      if (cloudSyncReady && cloudSyncUserId === user.id) saveCloudProgress();
+      else if (authUserRaw) applyAuthenticatedUser(authUserRaw).catch(console.error);
+    }
   });
   window.addEventListener("focus", () => { if (user?.id && navigator.onLine && cloudSyncReady) saveCloudProgress(); });
   document.addEventListener("visibilitychange", () => {
-    if (document.visibilityState === "hidden") { saveAccountOfflineCache(user?.id); saveCloudProgress(); }
+    if (document.visibilityState === "hidden") { saveAccountOfflineCache(user?.id); saveCloudProgress(); saveGuestOfflineCache(); }
     else if (user?.id && navigator.onLine && cloudSyncReady) saveCloudProgress();
   });
-  // Busca alterações de outros dispositivos sem exigir fechar/reabrir o aplicativo.
-  // O intervalo é pausado automaticamente quando a aba/app fica em segundo plano.
   window.setInterval(() => {
     if (document.visibilityState === "visible" && user?.id && navigator.onLine && cloudSyncReady) saveCloudProgress();
   }, 12000);
-  window.addEventListener("pagehide", () => { saveAccountOfflineCache(user?.id); saveCloudProgress(); });
+  window.addEventListener("pagehide", () => { saveAccountOfflineCache(user?.id); saveCloudProgress(); saveGuestOfflineCache(); });
 }
 async function resetPassword() {
   const email = ($("#authEmail")?.value || "").trim();
@@ -820,7 +859,7 @@ document.addEventListener("click", async e => {
 async function action(a) {
   if (a === "change-course") { closeModal(); const el = document.createElement("div"); el.id = "coursePicker"; el.className = "course-picker"; document.body.appendChild(el); return showCoursePicker(false); }
   if (a === "login") return openAuth("entrar");
-  if (a === "logout") { closeModal(); if (!supabaseClient) return toast("Não foi possível conectar ao serviço de login."); const { error } = await supabaseClient.auth.signOut(); if (error) return toast(friendlyAuthError(error)); user = null; paintProfile(); render(); return toast("Você saiu da conta."); }
+  if (a === "logout") { closeModal(); if (!supabaseClient) return toast("Não foi possível conectar ao serviço de login."); const oldId = user?.id; if (oldId) { saveAccountOfflineCache(oldId); if (navigator.onLine && cloudSyncReady) await saveCloudProgress(); } const { error } = await supabaseClient.auth.signOut(); if (error) return toast(friendlyAuthError(error)); switchToGuestContext(); return toast("Você saiu da conta."); }
   if (a === "tour") { closeModal(); return startTour(); }
   if (a === "career-guide") return info("Como funciona", "A 1ª fase é comum a todos. Na 2ª fase, o 1º dia reúne Português e Redação e o 2º dia traz as disciplinas específicas da carreira escolhida.");
   if (a === "new-theme") return info("Novo tema", "O sorteio de temas de FUVESTs anteriores entra junto com o conteúdo.");
